@@ -2,13 +2,69 @@ import asyncio
 import os
 import json
 import csv
-from datetime import datetime
 from pydoll.browser.chromium import Chrome
 from pydoll.browser.options import ChromiumOptions
 
+
+FIELDNAMES = ['title', 'price', 'condition', 'sold_date', 'shipping', 'rating', 'reviews_count', 'seller', 'seller_feedback', 'url']
+
+
+def load_existing_products(csv_filename, json_filename):
+    """Load previously saved products so new runs update existing files."""
+    if os.path.exists(json_filename):
+        try:
+            with open(json_filename, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                return data
+        except (json.JSONDecodeError, OSError):
+            pass
+
+    if os.path.exists(csv_filename):
+        try:
+            with open(csv_filename, 'r', newline='', encoding='utf-8') as csvfile:
+                return list(csv.DictReader(csvfile))
+        except OSError:
+            pass
+
+    return []
+
+
+def merge_products(existing_products, new_products):
+    """Merge products while removing duplicates using URL, then title+price fallback."""
+    merged = []
+    seen_urls = set()
+    seen_fallback = set()
+
+    for product in existing_products + new_products:
+        if not isinstance(product, dict):
+            continue
+
+        normalized = {field: product.get(field, 'N/A') for field in FIELDNAMES}
+
+        url_key = (normalized.get('url') or '').strip().lower()
+        title_key = (normalized.get('title') or '').strip().lower()
+        price_key = (normalized.get('price') or '').strip().lower()
+        fallback_key = (title_key, price_key)
+
+        if url_key and url_key != 'n/a':
+            if url_key in seen_urls:
+                continue
+            seen_urls.add(url_key)
+        else:
+            if fallback_key in seen_fallback:
+                continue
+            seen_fallback.add(fallback_key)
+
+        merged.append(normalized)
+
+    return merged
+
 async def scrape_ebay_page(tab, category_url, category_name, page_num):
     """Scrape a single page of eBay listings"""
-    ebay_url = f'{category_url}&_pgn={page_num}&rt=nc'
+    # Replace the page number in the URL
+    import re
+    ebay_url = re.sub(r'_pgn=\d+', f'_pgn={page_num}', category_url)
     
     products = []
     
@@ -16,19 +72,19 @@ async def scrape_ebay_page(tab, category_url, category_name, page_num):
     await tab.go_to(ebay_url)
         
     # Wait longer for the page to load dynamically - increase wait time for later pages
-    wait_time = 5 + (page_num // 5) * 2  # Add 2 seconds for every 5 pages
+    wait_time = 8 + (page_num // 5) * 2  # Increased initial wait for 240 items
     print(f"[Page {page_num}] Waiting for page to fully load... ({wait_time}s)")
     await asyncio.sleep(wait_time)
     
-    # Scroll down multiple times to trigger lazy loading of all products
-    print(f"[Page {page_num}] Scrolling to load all products...")
-    for i in range(8):  # Increased scroll count
-        await tab.execute_script(f"window.scrollTo(0, {(i+1) * 1000});")
+    # Scroll down multiple times to trigger lazy loading of all 240 products
+    print(f"[Page {page_num}] Scrolling to load all 240 products...")
+    for i in range(15):  # Increased scroll count for 4x more items
+        await tab.execute_script(f"window.scrollTo(0, {(i+1) * 1500});")
         await asyncio.sleep(1.5)  # Longer pause between scrolls
     
     # Scroll to bottom
     await tab.execute_script("window.scrollTo(0, document.body.scrollHeight);")
-    await asyncio.sleep(5)  # Increased wait time
+    await asyncio.sleep(8)  # Increased wait time for all items to load
         
     # Get page HTML content using JavaScript
     print(f"[Page {page_num}] Getting page HTML...")
@@ -133,6 +189,7 @@ async def scrape_ebay_page(tab, category_url, category_name, page_num):
                 product.setdefault('url', 'N/A')
                 product.setdefault('rating', 'N/A')
                 product.setdefault('reviews_count', 'N/A')
+                product.setdefault('seller', 'N/A')
                 product.setdefault('seller_feedback', 'N/A')
                 
                 products.append(product)
@@ -277,6 +334,20 @@ async def scrape_ebay_page(tab, category_url, category_name, page_num):
                     break
             else:
                 product['reviews_count'] = 'N/A'
+
+            # Extract seller name (e.g. "2014xcess") from seller + feedback row
+            seller_patterns = [
+                r'<div class="su-card-container__attributes__secondary">[\s\S]*?<div class="s-card__attribute-row">[\s\S]*?<span class="su-styled-text primary large">\s*([^<]+?)\s*</span>\s*<span class="su-styled-text primary large">\s*[\d.]+%\s+positive\s+\([^\)]+\)\s*</span>',
+                r'<span class="su-styled-text primary large">\s*([^<]+?)\s*</span>\s*<span class="su-styled-text primary large">\s*[\d.]+%\s+positive\s+\([^\)]+\)\s*</span>',
+                r'class="s-item__seller-info-text">\s*([^<]+?)\s*</span>'
+            ]
+            for pattern in seller_patterns:
+                seller_match = re.search(pattern, item_html, re.DOTALL)
+                if seller_match:
+                    product['seller'] = seller_match.group(1).strip()
+                    break
+            else:
+                product['seller'] = 'N/A'
             
             # Extract seller feedback - look for "X% positive (Y)" pattern
             seller_feedback_patterns = [
@@ -301,6 +372,7 @@ async def scrape_ebay_page(tab, category_url, category_name, page_num):
                 product.setdefault('url', 'N/A')
                 product.setdefault('rating', 'N/A')
                 product.setdefault('reviews_count', 'N/A')
+                product.setdefault('seller', 'N/A')
                 product.setdefault('seller_feedback', 'N/A')
                 
                 products.append(product)
@@ -316,23 +388,28 @@ async def main():
     categories = {
         '1': {
             'name': 'Gaming Mouse',
-            'url': 'https://www.ebay.com/sch/i.html?_nkw=gaming+mouse+-parts+-broken&_sacat=23160&LH_Sold=1&LH_Complete=1'
+            'url': 'https://www.ebay.com/sch/i.html?_nkw=gaming+mouse&_sacat=3676&_from=R40&LH_Complete=1&LH_Sold=1&_ipg=240&_pgn=1&rt=nc',
+            'default_pages': 47
         },
         '2': {
             'name': 'Gaming Keyboard',
-            'url': 'https://www.ebay.com/sch/i.html?_nkw=gaming+keyboard+-parts+-broken&_sacat=33963&LH_Sold=1&LH_Complete=1'
+            'url': 'https://www.ebay.com/sch/i.html?_nkw=gaming+keyboard&_sacat=3676&_from=R40&LH_Complete=1&LH_Sold=1&_ipg=240&_pgn=1&rt=nc',
+            'default_pages': 31
         },
         '3': {
             'name': 'Gaming Headset',
-            'url': 'https://www.ebay.com/sch/i.html?_nkw=gaming+headset+-parts+-broken&_sacat=80077&LH_Sold=1&LH_Complete=1'
+            'url': 'https://www.ebay.com/sch/i.html?_nkw=gaming+headset&_sacat=9394&_from=R40&LH_Complete=1&LH_Sold=1&_ipg=240&_pgn=1&rt=nc',
+            'default_pages': 2
         },
         '4': {
-            'name': 'External Hard Drive/SSD',
-            'url': 'https://www.ebay.com/sch/i.html?_nkw=external+hard+drive+SSD+-parts+-broken&_sacat=131553&LH_Sold=1&LH_Complete=1'
+            'name': 'External Hard Drive',
+            'url': 'https://www.ebay.com/sch/i.html?_nkw=external+hard+drive&_sacat=182085&_from=R40&LH_Complete=1&LH_Sold=1&_ipg=240&_pgn=1&rt=nc',
+            'default_pages': 69
         },
         '5': {
             'name': 'All Categories',
-            'url': 'all'
+            'url': 'all',
+            'default_pages': 100
         }
     }
     
@@ -347,11 +424,34 @@ async def main():
         print("Invalid choice. Defaulting to Gaming Mouse.")
         category_choice = '1'
     
-    # Get number of pages
+    # Get the default page count for selected category
+    if category_choice == '5':
+        # For "All Categories", show combined defaults
+        default_info = "Gaming Mouse: 47, Keyboard: 31, Headset: 2, Hard Drive: 69"
+        # Sum of all individual defaults
+        default_pages = sum(categories[k]['default_pages'] for k in ['1', '2', '3', '4'])  # Total: 149
+    else:
+        default_pages = categories[category_choice]['default_pages']
+        default_info = str(default_pages)
+    
+    # Get starting page number
     try:
-        num_pages = int(input("How many pages do you want to scrape per category? (default: 100): ") or "100")
+        start_page = int(input("Starting page number (default: 1): ") or "1")
     except ValueError:
-        num_pages = 100
+        start_page = 1
+    
+    # Get number of pages
+    use_individual_defaults = False
+    if category_choice == '5':
+        # Automatically use individual defaults for each category
+        use_individual_defaults = True
+        num_pages = None
+        print(f"\nUsing individual defaults: {default_info}")
+    else:
+        try:
+            num_pages = int(input(f"How many pages do you want to scrape per category? (default: {default_info}): ") or str(default_pages))
+        except ValueError:
+            num_pages = default_pages
     
     # Determine which categories to scrape
     if category_choice == '5':
@@ -359,9 +459,12 @@ async def main():
     else:
         selected_categories = [categories[category_choice]]
     
-    # Calculate estimated time
-    avg_time_per_page = 31  # seconds (includes wait time)
-    total_pages = num_pages * len(selected_categories)
+    # Calculate estimated time (longer per page due to 240 items)
+    avg_time_per_page = 50  # seconds (includes wait time for 240 items)
+    if use_individual_defaults:
+        total_pages = sum(cat['default_pages'] for cat in selected_categories)
+    else:
+        total_pages = num_pages * len(selected_categories)
     estimated_time_seconds = total_pages * avg_time_per_page
     estimated_hours = estimated_time_seconds // 3600
     estimated_minutes = (estimated_time_seconds % 3600) // 60
@@ -370,7 +473,12 @@ async def main():
     print(f"Scraping Plan:")
     print(f"{'='*60}")
     print(f"Categories: {len(selected_categories)}")
-    print(f"Pages per category: {num_pages}")
+    if use_individual_defaults:
+        for cat in selected_categories:
+            print(f"  - {cat['name']}: {cat['default_pages']} pages")
+    else:
+        print(f"Pages per category: {num_pages}")
+    print(f"Starting page: {start_page}")
     print(f"Total pages: {total_pages}")
     print(f"Estimated time: {estimated_hours}h {estimated_minutes}m")
     print(f"{'='*60}\n")
@@ -380,10 +488,7 @@ async def main():
         print("Scraping cancelled.")
         return
     
-    
-    # Create timestamped filename base
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    
+
     # Initialize browser options with better anti-detection
     options = ChromiumOptions()
     options.add_argument('--headless=new')
@@ -403,31 +508,37 @@ async def main():
             print(f"CATEGORY {cat_idx}/{len(selected_categories)}: {category['name']}")
             print(f"{'='*60}\n")
             
-            # Create category-specific filename
-            safe_name = category['name'].replace('/', '_').replace(' ', '_').lower()
-            csv_filename = f"ebay_{safe_name}_{timestamp}.csv"
-            json_filename = f"ebay_{safe_name}_{timestamp}.json"
+            # Determine pages for this category
+            category_pages = category['default_pages'] if use_individual_defaults else num_pages
             
-            all_products = []
+            # Use stable category-specific filenames so files are updated across runs
+            safe_name = category['name'].replace('/', '_').replace(' ', '_').lower()
+            csv_filename = f"ebay_{safe_name}.csv"
+            json_filename = f"ebay_{safe_name}.json"
+
+            all_products = load_existing_products(csv_filename, json_filename)
+            if all_products:
+                print(f"[Info] Found existing file data: {len(all_products)} products in {csv_filename}. New scrape will update this file.")
             
             # Scrape each page
-            for page_num in range(1, num_pages + 1):
+            for page_num in range(start_page, start_page + category_pages):
+                current_page_index = page_num - start_page + 1
                 print(f"\n{'='*60}")
-                print(f"SCRAPING PAGE {page_num} of {num_pages}")
+                print(f"SCRAPING PAGE {current_page_index} of {category_pages} (Page #{page_num})")
                 print(f"{'='*60}\n")
                 
                 page_products = await scrape_ebay_page(tab, category['url'], category['name'], page_num)
                 all_products.extend(page_products)
                 
                 print(f"\n[Page {page_num}] Collected {len(page_products)} products")
-                print(f"[Progress] Total products so far: {len(all_products)}")
+                all_products = merge_products(all_products, page_products)
+                print(f"[Progress] Total unique products so far: {len(all_products)}")
                 
                 # Save progress incrementally after each page
                 if all_products:
                     # Write to CSV
-                    fieldnames = ['title', 'price', 'condition', 'sold_date', 'shipping', 'rating', 'reviews_count', 'seller_feedback', 'url']
                     with open(csv_filename, 'w', newline='', encoding='utf-8') as csvfile:
-                        writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+                        writer = csv.DictWriter(csvfile, fieldnames=FIELDNAMES)
                         writer.writeheader()
                         for product in all_products:
                             writer.writerow(product)
@@ -439,8 +550,8 @@ async def main():
                     print(f"[Checkpoint] Progress saved: {len(all_products)} products saved to {csv_filename}")
                 
                 # Wait between pages to avoid rate limiting - increase delay after page 4
-                if page_num < num_pages:
-                    delay = 5 if page_num >= 4 else 3  # Longer delay after page 4
+                if page_num < start_page + category_pages - 1:
+                    delay = 7 if page_num >= 4 else 5  # Longer delay for 240 items per page
                     print(f"\nWaiting {delay} seconds before next page...")
                     await asyncio.sleep(delay)
             
@@ -448,7 +559,7 @@ async def main():
             print(f"CATEGORY COMPLETE: {category['name']}")
             print(f"{'='*60}")
             if all_products:
-                print(f"✓ Successfully scraped {len(all_products)} products from {num_pages} page(s)")
+                print(f"✓ Successfully scraped {len(all_products)} products from {category_pages} page(s)")
                 print(f"✓ Data saved to CSV: {csv_filename}")
                 print(f"✓ Data saved to JSON: {json_filename}")
             else:
